@@ -1,47 +1,77 @@
-import os from 'node:os';
-import WebSocket from 'ws';
+import { DockerMonitor } from './docker';
+import type { AgentMessage, ContainerInfo } from './schemas';
+import { WsClient } from './ws-client';
 
-import { ENV } from './config';
-import { getHost } from './utils';
-
-function getAgentId(): string {
-    return ENV.AGENT_ID ?? os.hostname();
+export interface AgentOptions {
+    wsUrl: string;
 }
 
-export async function connectPresenceSocket(): Promise<void> {
-    const wsUrl = new URL(ENV.AGENT_WS_PATH, ENV.MONITOR_URL);
+export class DockerAgent {
+    private docker: DockerMonitor;
+    private ws: WsClient;
 
-    // MONITOR_URL is http(s) -> ws(s)
-    wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+    constructor(options: AgentOptions) {
+        this.docker = new DockerMonitor();
+        this.ws = new WsClient({
+            url: options.wsUrl,
+        });
+    }
 
-    const agentId = getAgentId();
-    const host = getHost();
+    async start(): Promise<void> {
+        this.docker.on(
+            'container_event',
+            (data: { event: string; container: ContainerInfo }) => {
+                const message: AgentMessage = {
+                    type: 'container_event',
+                    event: data.event,
+                    container: data.container,
+                    timestamp: Date.now(),
+                };
 
-    const connect = () => {
-        const ws = new WebSocket(wsUrl.toString());
+                console.log(
+                    `[agent] Container ${data.event}: ${data.container.name} (${data.container.id.slice(0, 12)})`,
+                );
 
-        ws.on('open', () => {
-            ws.send(
-                JSON.stringify({
-                    type: 'agent_hello',
-                    agentId,
-                    host,
-                    userAgent: `lc-agent/${process.env.npm_package_version ?? '1.0.0'}`,
-                }),
-            );
-            console.log(`[agent] presence connected (${agentId} -> ${host})`);
+                this.ws.send(message);
+            },
+        );
+
+        this.docker.on('error', (error) => {
+            console.error(`[agent] Docker error: ${error.message}`);
         });
 
-        ws.on('close', () => {
-            console.warn('[agent] presence disconnected; reconnecting...');
-            setTimeout(connect, ENV.RECONNECT_DELAY_MS);
+        this.ws.on('connected', () => {
+            this.inqure().catch((error) => {
+                console.error('[agent] Failed to send full state:', error);
+            });
         });
 
-        ws.on('error', (err) => {
-            console.warn('[agent] presence socket error', err);
-            // close triggers reconnect
-        });
-    };
+        await this.docker.start();
+        console.log('[agent] Listening for Docker events.');
 
-    connect();
+        this.ws.connect();
+    }
+
+    stop(): void {
+        console.log('[agent] Shutting down…');
+
+        this.docker.stop();
+        this.ws.disconnect();
+    }
+
+    private async inqure(): Promise<void> {
+        const containers = await this.docker.fetch();
+
+        const message: AgentMessage = {
+            type: 'full_state',
+            containers,
+            timestamp: Date.now(),
+        };
+
+        console.log(
+            `[agent] Sending full state (${containers.length} containers).`,
+        );
+
+        this.ws.send(message);
+    }
 }

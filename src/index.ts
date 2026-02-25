@@ -1,21 +1,27 @@
-import { connectPresenceSocket } from './agent';
-import { ENV } from './config';
-import { startEventLoop } from './events.js';
-import { reconcileStartup } from './handlers.js';
-import { getHost } from './utils';
+import { DockerAgent } from './agent';
+
+const WS_URL = process.env.WS_URL ?? 'ws://localhost:8080';
+
+const agent = new DockerAgent({
+    wsUrl: WS_URL,
+});
 
 async function main(): Promise<void> {
-    console.log(`[agent] monitor=${ENV.MONITOR_URL}`);
-    console.log(`[agent] host=${getHost()}`);
-    console.log(`[agent] docker_socket=${ENV.DOCKER_SOCKET}`);
-    console.log(`[agent] require_published_port=${ENV.REQUIRE_PUBLISHED_PORT}`);
+    console.log(`[main] Docker Agent starting (server: ${WS_URL})`);
 
-    await reconcileStartup();
-    await startEventLoop();
-    await connectPresenceSocket();
+    await agent.start();
+
+    const shutdown = () => {
+        agent.stop();
+
+        process.exit(0);
+    };
+
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
 }
 
-main().catch((e) => {
-    console.error('[agent] fatal', e);
-    process.exitCode = 1;
+main().catch((error) => {
+    console.error('[main] Unhandled error:', error);
+    process.exit(1);
 });
